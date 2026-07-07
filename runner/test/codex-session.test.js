@@ -362,4 +362,30 @@ const driverFor = (client, extra = {}) =>
   // the priority and is exercised directly via the CodexSessionDriver constructor.
 }
 
+// 14) a completed turn whose text violates the schema settles as FAILED — a started
+//     turn is never re-sent (unlike the one-shot retry path), so the bad shape must
+//     not reach workflow code as a completed result. The raw text stays inspectable.
+{
+  const client = new FakeClient();
+  const driver = driverFor(client);
+  const schema = { type: "object", required: ["bugs", "note"], properties: { bugs: { type: "array" }, note: { type: "string" } } };
+
+  const t1 = await driver.beginTurn("find bugs", { schema });
+  client.emitMessageCompleted("th", '{"bugs":[]}'); // parses, but "note" is missing
+  client.emitTurnCompleted("th", { id: t1.turnId, status: "completed" });
+  const out = await t1.completion;
+  assert.equal(out.status, "failed", "schema mismatch settles the turn as failed");
+  assert.equal(out.result, null, "no wrong-shape result is exposed");
+  assert.match(out.error, /structured output mismatch/, "the error names the mismatch");
+  assert.equal(out.text, '{"bugs":[]}', "the raw text stays available for inspection");
+
+  // a conforming turn on the same driver still completes normally
+  const t2 = await driver.beginTurn("again", { schema });
+  client.emitMessageCompleted("th", '{"bugs":[],"note":"ok"}');
+  client.emitTurnCompleted("th", { id: t2.turnId, status: "completed" });
+  const out2 = await t2.completion;
+  assert.equal(out2.status, "completed", "a conforming result is unaffected");
+  assert.deepEqual(out2.result, { bugs: [], note: "ok" });
+}
+
 console.log("codex-session driver checks passed ✓");

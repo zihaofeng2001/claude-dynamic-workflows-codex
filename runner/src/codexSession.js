@@ -22,6 +22,7 @@ import {
   buildTurnParams,
   attachAgentMessageCollector,
   parseSchemaResult,
+  schemaMismatch,
   isRetryable,
 } from "./codexAgent.js";
 import { resolveModel } from "./modelMap.js";
@@ -169,11 +170,24 @@ export class CodexSessionDriver {
       const tokens = after ? Math.max(0, (after.total ?? 0) - tokensBefore) : null;
       const ms = Date.now() - startedAt;
       const raw = turn?.status;
-      const status = raw === "completed" ? "completed" : raw === "interrupted" ? "interrupted" : "failed";
+      let status = raw === "completed" ? "completed" : raw === "interrupted" ? "interrupted" : "failed";
       let result = null;
       let error = null;
-      if (status === "completed") result = parseSchemaResult(text, turnOpts.schema);
-      else if (status === "failed") error = turn?.error?.message ?? String(errObj?.message ?? errObj ?? "turn failed");
+      if (status === "completed") {
+        result = parseSchemaResult(text, turnOpts.schema);
+        // A started turn is never re-sent (that would double-send), so unlike the
+        // one-shot path a schema mismatch can't retry — it settles as a FAILED
+        // outcome instead of handing workflow code a wrong shape. The raw text
+        // stays on the outcome for inspection; a controller can steer a fix.
+        const problem = turnOpts.schema ? schemaMismatch(result, turnOpts.schema) : null;
+        if (problem) {
+          status = "failed";
+          result = null;
+          error = `structured output mismatch: ${problem}`;
+        }
+      } else if (status === "failed") {
+        error = turn?.error?.message ?? String(errObj?.message ?? errObj ?? "turn failed");
+      }
       return { status, result, text, error, model: model ?? null, tokens, ms, turnId };
     };
 

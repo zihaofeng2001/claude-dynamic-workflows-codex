@@ -1251,6 +1251,11 @@ function makeFakeSessionFactory() {
   const t0 = Date.now();
   await assert.rejects(client.waitForNotification(() => false, 10_000), /app-server exited/);
   assert.ok(Date.now() - t0 < 5_000, "the waiter fails on transport death, not at its own timeout");
+  // a waiter registered AFTER the death must also reject at once (the terminal
+  // error is retained), closing the race between a response and the child's exit
+  const t1 = Date.now();
+  await assert.rejects(client.waitForNotification(() => false, 10_000), /app-server exited/);
+  assert.ok(Date.now() - t1 < 1_000, "late waiters reject immediately");
   await client.shutdown();
 }
 
@@ -1291,6 +1296,40 @@ function makeFakeSessionFactory() {
   assert.ok(methods.includes("turn/interrupt"), "the zombie turn was interrupted before the error surfaced");
   await shutdownClient();
   delete process.env.WF_TEST_RECORD;
+}
+
+// 48) backstop errors (agent cap, budget) abort the run even inside fan-out
+//     helpers — parallel()/pipeline() rethrow them instead of nulling the task
+//     like an ordinary per-item failure.
+{
+  const echo = async () => "ok";
+  await assert.rejects(
+    runWorkflowSource([
+      'export const meta = { name: "cap-par" };',
+      'return await parallel([() => agent("a"), () => agent("b")]);',
+    ].join("\n"), { runAgent: echo, counters: { agents: 999 } }),
+    /Agent cap/,
+    "the agent cap aborts a parallel() instead of becoming a null",
+  );
+
+  resetMeter(); // pretend a thread already burned past the ceiling, then fan out
+  recordTokenUsage({ threadId: "t-big", tokenUsage: { total: { inputTokens: 900, outputTokens: 200, reasoningOutputTokens: 0, totalTokens: 1100 } } });
+  await assert.rejects(
+    runWorkflowSource([
+      'export const meta = { name: "bud-pipe" };',
+      'return await pipeline([1, 2], (x) => agent("p" + x));',
+    ].join("\n"), { runAgent: echo, budgetTotal: 1000 }),
+    /budget exhausted/i,
+    "budget exhaustion aborts a pipeline() instead of becoming nulls",
+  );
+  resetMeter();
+
+  // an ordinary thunk failure still degrades to null (unchanged semantics)
+  const r = await runWorkflowSource([
+    'export const meta = { name: "still-null" };',
+    'return await parallel([() => agent("a"), () => { throw new Error("ordinary"); }]);',
+  ].join("\n"), { runAgent: echo });
+  assert.deepEqual([...r], ["ok", null], "non-backstop errors keep the null contract");
 }
 
 console.log("offline checks passed ✓");

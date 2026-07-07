@@ -16,6 +16,7 @@ export class AppServerClient extends EventEmitter {
   #nextId = 1;
   #pending = new Map();
   #waiters = new Set(); // in-flight waitForNotification calls — failed on transport death
+  #transportError = null; // terminal transport error, retained for late-registering waiters
   #state = "disconnected";
   #generation = 0;
 
@@ -40,6 +41,7 @@ export class AppServerClient extends EventEmitter {
     this.#generation += 1;
     const generation = this.#generation;
     this.#state = "connecting";
+    this.#transportError = null;
 
     const command = this.options.command ?? "codex";
     const args = this.options.args ?? ["app-server", "--listen", "stdio://"];
@@ -62,12 +64,14 @@ export class AppServerClient extends EventEmitter {
     this.#child.on("exit", (code, signal) => {
       if (generation !== this.#generation) return;
       const err = new Error(`app-server exited code=${code} signal=${signal}`);
+      this.#transportError = err; // retained: waiters registered after this reject at once
       this.#closePending(err);
       this.#failWaiters(err); // a dead server sends no more notifications — fail fast, not at timeout
       this.#state = "disconnected";
       this.emit("transport", { stage: "exit", code, signal });
     });
     this.#child.on("error", (err) => {
+      this.#transportError = err;
       this.#closePending(err);
       this.#failWaiters(err);
       this.#state = "disconnected";
@@ -93,8 +97,10 @@ export class AppServerClient extends EventEmitter {
 
   async shutdown() {
     this.#generation += 1;
-    this.#closePending(new Error("client shut down"));
-    this.#failWaiters(new Error("client shut down"));
+    const err = new Error("client shut down");
+    this.#transportError = err;
+    this.#closePending(err);
+    this.#failWaiters(err);
     this.#state = "disconnected";
     try {
       this.#child?.stdin.end();
@@ -161,6 +167,10 @@ export class AppServerClient extends EventEmitter {
   }
 
   waitForNotification(predicate, timeoutMs) {
+    // The transport already died: no notification can ever arrive. Reject at once
+    // instead of sitting out the timeout (closes the race where the death lands
+    // between a request's response and the waiter's registration).
+    if (this.#transportError) return Promise.reject(this.#transportError);
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         cleanup();

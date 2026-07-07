@@ -162,9 +162,16 @@ export function createRuntime({
   // shared counter, by every nested workflow's agents too.
   function bumpAgentCount() {
     if (++shared.agents > AGENT_CAP) {
-      throw new Error(`Agent cap (${AGENT_CAP}) exceeded — runaway workflow?`);
+      const err = new Error(`Agent cap (${AGENT_CAP}) exceeded — runaway workflow?`);
+      err.code = "AGENT_CAP_EXCEEDED";
+      throw err;
     }
   }
+  // Backstop errors must abort the whole run: fan-out helpers rethrow these
+  // instead of absorbing them into a null like an ordinary per-item failure
+  // (a swallowed budget trip would let the run "complete" and skip the CLI's
+  // resume hint; a swallowed cap would defeat the runaway guard).
+  const isBackstop = (e) => e?.code === "BUDGET_EXCEEDED" || e?.code === "AGENT_CAP_EXCEEDED";
   // Budget gate shared by agent() and session start/steer. Throws BUDGET_EXCEEDED.
   function checkBudget() {
     if (budgetTotal && meterSpent() >= budgetTotal) {
@@ -290,6 +297,7 @@ export function createRuntime({
           Promise.resolve()
             .then(t)
             .catch((e) => {
+              if (isBackstop(e)) throw e;
               onLog?.(`  ! parallel task failed: ${e?.message ?? e}`);
               return null;
             }),
@@ -312,6 +320,7 @@ export function createRuntime({
             try {
               v = await stage(v, item, i);
             } catch (e) {
+              if (isBackstop(e)) throw e;
               onLog?.(`  ! pipeline item ${i} dropped: ${e?.message ?? e}`);
               return null;
             }
