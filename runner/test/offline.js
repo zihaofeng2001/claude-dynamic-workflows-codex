@@ -15,7 +15,8 @@ import { identityHash, Journal } from "../src/journal.js";
 import { liveState, buildRunModel, locateRun, listJournals } from "../src/runModel.js";
 import { resolveModel, pickFrontier } from "../src/modelMap.js";
 import { loadAgentType } from "../src/agentTypes.js";
-import { isRetryable, strictifySchema } from "../src/codexAgent.js";
+import { isRetryable, strictifySchema, schemaMismatch, codexAgent, shutdownClient } from "../src/codexAgent.js";
+import { AppServerClient } from "../src/appServerClient.js";
 import { recordTokenUsage, resetMeter, tokensSpent, outputSpent, tokensForThread, markResumedThread } from "../src/meter.js";
 import { versionDriftNote } from "../src/codexVersion.js";
 
@@ -1094,6 +1095,202 @@ function makeFakeSessionFactory() {
   assert.equal(run.checkpoints[0].answer, "deny");
   assert.equal(run.checkpoints[0].source, "default");
   await rm(dir, { recursive: true, force: true });
+}
+
+// ── Nesting, caps, resume gaps, structured-output validation, transport death ──
+
+// 40) workflow() nesting is one level only: a child started by workflow() cannot
+//     call workflow() itself (previously unenforced — unbounded recursion).
+{
+  const dir = await mkdtemp(join(tmpdir(), "wf-nest-"));
+  const grandchild = join(dir, "grandchild.workflow.js");
+  await writeFile(grandchild, 'export const meta = { name: "gc" };\nreturn "gc";');
+  const child = join(dir, "child.workflow.js");
+  await writeFile(child, `export const meta = { name: "c" };\nreturn await workflow({ scriptPath: ${JSON.stringify(grandchild)} });`);
+  const parent = [
+    'export const meta = { name: "p" };',
+    `return await workflow({ scriptPath: ${JSON.stringify(child)} });`,
+  ].join("\n");
+  await assert.rejects(runWorkflowSource(parent, {}), /one level only/, "workflow() inside a child throws");
+  await rm(dir, { recursive: true, force: true });
+}
+
+// 41) the 1000-agent cap spans nested workflows (one shared counter), instead of
+//     each child getting a fresh 1000. Seed the counter near the cap via the seam.
+{
+  const dir = await mkdtemp(join(tmpdir(), "wf-cap-"));
+  const child = join(dir, "child.workflow.js");
+  await writeFile(child, 'export const meta = { name: "c" };\nreturn await agent("child-1");');
+  const echo = async (p) => `r:${p}`;
+  const src = [
+    'export const meta = { name: "p" };',
+    'await agent("parent-1");', // 999 -> 1000: still under the cap
+    `return await workflow({ scriptPath: ${JSON.stringify(child)} });`, // child's agent -> 1001: throws
+  ].join("\n");
+  await assert.rejects(
+    runWorkflowSource(src, { runAgent: echo, counters: { agents: 999 } }),
+    /Agent cap/,
+    "a child workflow's agents count against the SAME cap as the parent's",
+  );
+  await rm(dir, { recursive: true, force: true });
+}
+
+// 42) nested workflows namespace their human()/session keys in the SHARED journal,
+//     so a --resume can't replay the child's state into the parent (regression:
+//     both sides used to journal as human:q1#0 / sess:s1#0, last-write-wins).
+{
+  const dir = await mkdtemp(join(tmpdir(), "wf-nestkeys-"));
+  const child = join(dir, "child.workflow.js");
+  await writeFile(child, [
+    'export const meta = { name: "c" };',
+    'const s = await agent.start("w delay=2", { label: "w" });',
+    'await s.wait();',
+    'return await human("child q?", { default: "CHILD" });',
+  ].join("\n"));
+  const src = [
+    'export const meta = { name: "p" };',
+    'const a = await human("parent q?", { default: "PARENT" });',
+    `const b = await workflow({ scriptPath: ${JSON.stringify(child)} });`,
+    'return { a, b };',
+  ].join("\n");
+  const jpath = join(dir, "n.jsonl");
+  const j1 = new Journal(jpath, { reuse: false });
+  await j1.load();
+  const fake = makeFakeSessionFactory();
+  const r1 = await runWorkflowSource(src, { journal: j1, startSession: fake.startSession });
+  assert.equal(r1.a, "PARENT");
+  assert.equal(r1.b, "CHILD");
+  const keys = (await readFile(jpath, "utf8")).trim().split("\n").map((l) => JSON.parse(l).key);
+  assert.deepEqual(keys.sort(), ["human:q1#0", "human:w1:q1#0", "sess:w1:s1#0"],
+    "the child's gate and worker keys carry its w1: namespace");
+  const j2 = new Journal(jpath, { reuse: true });
+  await j2.load();
+  const fake2 = makeFakeSessionFactory();
+  const r2 = await runWorkflowSource(src, { journal: j2, startSession: fake2.startSession });
+  assert.equal(r2.a, "PARENT", "resume replays the parent's own answer");
+  assert.equal(r2.b, "CHILD", "…and the child's own answer");
+  await rm(dir, { recursive: true, force: true });
+}
+
+// 43) a journaled null (an interrupted turn) is NOT replayed on resume — the agent
+//     re-runs live; a real cached result still replays at 0 tokens.
+{
+  const dir = await mkdtemp(join(tmpdir(), "wf-nullcache-"));
+  const jpath = join(dir, "n.jsonl");
+  const src = 'export const meta = { name: "nc" };\nreturn await agent("q");';
+  const j1 = new Journal(jpath, { reuse: false });
+  await j1.load();
+  await runWorkflowSource(src, { journal: j1, runAgent: async () => null }); // interrupted -> null journaled
+  const j2 = new Journal(jpath, { reuse: true });
+  await j2.load();
+  let ran = 0;
+  const r2 = await runWorkflowSource(src, { journal: j2, runAgent: async () => { ran++; return "real"; } });
+  assert.equal(r2, "real", "the null gap re-runs live on resume");
+  assert.equal(ran, 1, "the model was actually called");
+  const j3 = new Journal(jpath, { reuse: true });
+  await j3.load();
+  let ran3 = 0;
+  const r3 = await runWorkflowSource(src, { journal: j3, runAgent: async () => { ran3++; return "other"; } });
+  assert.equal(r3, "real", "a real result replays from the journal");
+  assert.equal(ran3, 0, "…without calling the model");
+  await rm(dir, { recursive: true, force: true });
+}
+
+// 44) parallel()/pipeline() reject oversized fan-ins explicitly (the native 4096
+//     cap) instead of silently accepting a runaway list.
+{
+  await assert.rejects(
+    runWorkflowSource('export const meta={name:"cap1"};return await parallel(Array.from({length:4097},()=>()=>1));', {}),
+    /4096/,
+  );
+  await assert.rejects(
+    runWorkflowSource('export const meta={name:"cap2"};return await pipeline(Array.from({length:4097},(_,i)=>i),(x)=>x);', {}),
+    /4096/,
+  );
+  const ok = await runWorkflowSource(
+    'export const meta={name:"cap3"};const r=await parallel(Array.from({length:10},(_,i)=>()=>i));return r.length;', {});
+  assert.equal(ok, 10, "normal fan-outs are unaffected");
+}
+
+// 45) schemaMismatch: shallow structured-output check; explicitly tagged errors
+//     retry regardless of message classification.
+{
+  const S = { type: "object", required: ["bugs"], properties: { bugs: { type: "array" }, note: { type: "string" } } };
+  assert.equal(schemaMismatch({ bugs: [], note: "" }, S), null, "complete object passes");
+  assert.match(schemaMismatch({ bugs: [] }, S), /note/, "a missing declared property is flagged (strict mode sends all)");
+  assert.match(schemaMismatch(null, S), /no parseable JSON object/, "null (unparseable text) is flagged");
+  assert.match(schemaMismatch([1], S), /no parseable JSON object/, "an array is not an object result");
+  assert.equal(schemaMismatch("text", null), null, "schema-less results are never checked");
+  assert.equal(schemaMismatch("anything", { type: "string" }), null, "non-object roots stay the server's job");
+  const err = new Error("structured output mismatch: missing required key(s): bugs");
+  err.retryable = true;
+  assert.equal(isRetryable(err), true, "tagged errors retry even when no message pattern matches");
+}
+
+// 46) waitForNotification fails fast when the app-server dies (previously it sat
+//     out its full timeout — up to 10 minutes of dead air per in-flight agent).
+{
+  const fakeSrv = [
+    'let buf = "";',
+    'process.stdin.on("data", (c) => {',
+    '  buf += c;',
+    '  let i;',
+    '  while ((i = buf.indexOf("\\n")) !== -1) {',
+    '    const line = buf.slice(0, i); buf = buf.slice(i + 1);',
+    '    if (!line.trim()) continue;',
+    '    const f = JSON.parse(line);',
+    '    if (f.id != null && f.method === "initialize") {',
+    '      process.stdout.write(JSON.stringify({ id: f.id, result: {} }) + "\\n");',
+    '      setTimeout(() => process.exit(0), 120);',
+    '    }',
+    '  }',
+    '});',
+  ].join("\n");
+  const client = new AppServerClient({ command: process.execPath, args: ["-e", fakeSrv] });
+  await client.connect();
+  const t0 = Date.now();
+  await assert.rejects(client.waitForNotification(() => false, 10_000), /app-server exited/);
+  assert.ok(Date.now() - t0 < 5_000, "the waiter fails on transport death, not at its own timeout");
+  await client.shutdown();
+}
+
+// 47) a timed-out one-shot turn is interrupted (best-effort) before the error
+//     surfaces, so a retry can't run alongside a zombie turn still billing tokens.
+{
+  const record = join(await mkdtemp(join(tmpdir(), "wf-zombie-")), "methods.txt");
+  process.env.WF_TEST_RECORD = record;
+  const fakeSrv = [
+    'const fs = require("node:fs");',
+    'let buf = "";',
+    'process.stdin.on("data", (c) => {',
+    '  buf += c;',
+    '  let i;',
+    '  while ((i = buf.indexOf("\\n")) !== -1) {',
+    '    const line = buf.slice(0, i); buf = buf.slice(i + 1);',
+    '    if (!line.trim()) continue;',
+    '    const f = JSON.parse(line);',
+    '    if (f.id == null) continue;', // ignore notifications
+    '    fs.appendFileSync(process.env.WF_TEST_RECORD, f.method + "\\n");',
+    '    const result =',
+    '      f.method === "model/list" ? { data: [] } :',
+    '      f.method === "thread/start" ? { thread: { id: "t1" } } :',
+    '      f.method === "turn/start" ? { turn: { id: "turn1" } } : {};',
+    '    process.stdout.write(JSON.stringify({ id: f.id, result }) + "\\n");',
+    '  }',
+    '});',
+  ].join("\n"); // responds to everything but never emits turn/completed
+  await assert.rejects(
+    codexAgent("hang forever", {
+      clientOptions: { command: process.execPath, args: ["-e", fakeSrv] },
+      timeoutMs: 250,
+      retries: 0,
+    }),
+    /Timed out waiting for app-server notification/,
+  );
+  const methods = await readFile(record, "utf8");
+  assert.ok(methods.includes("turn/interrupt"), "the zombie turn was interrupted before the error surfaced");
+  await shutdownClient();
+  delete process.env.WF_TEST_RECORD;
 }
 
 console.log("offline checks passed ✓");

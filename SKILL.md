@@ -743,7 +743,9 @@ run-workflow <script.js>
   may have **already written files and journaled completed agents** — inspect the
   workspace and `.workflow-journal/<name>.jsonl` *before* redoing work, then
   `--resume` to finish (or assemble the final artifact from the journal results).
-- **Limits** — up to `min(16, cores−2)` agents run concurrently; 1,000 per run.
+- **Limits** — up to `min(16, cores−2)` agents run concurrently; 1,000 per run
+  (a shared cap — nested `workflow()` agents count against it); 4,096 items per
+  `parallel()`/`pipeline()` call (an explicit error, never a silent truncation).
 
 ## Output behavior
 

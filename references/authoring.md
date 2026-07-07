@@ -63,7 +63,7 @@ The only global that calls a model. Runs `prompt` as one Codex thread+turn.
 `opts`:
 | opt | meaning |
 | --- | --- |
-| `schema` | JSON Schema (object root, `additionalProperties:false` recommended) → Codex `outputSchema`; result is `JSON.parse`d |
+| `schema` | JSON Schema (object root, `additionalProperties:false` recommended) → Codex `outputSchema`; result is `JSON.parse`d and shallow-checked (an object carrying every declared property — a mismatch retries the turn) |
 | `model` | **Leave unset in scripts.** Runs are pinned to one latest-frontier model with `--frontier`, which overrides any per-call `model` anyway. (If you do set it, Claude ids/aliases auto-map to a Codex model.) |
 | `agentType` | name of a subagent in `.claude/agents/<name>.md`; its body becomes the system prompt, its frontmatter `model` a fallback |
 | `systemPrompt` | explicit developer instructions (overrides `agentType` body) |
@@ -81,7 +81,7 @@ The only global that calls a model. Runs `prompt` as one Codex thread+turn.
 **Barrier** fan-out: awaits all thunks. A thunk that throws (or whose agent
 errors) resolves to `null` — `.filter(Boolean)` before using. Use only when you
 genuinely need all results together (dedup/merge, early-exit on zero, cross-item
-comparison).
+comparison). At most 4,096 thunks per call (an explicit error, like `pipeline`).
 
 ### `pipeline(items, ...stages) → Promise<any[]>`
 **Default** for multi-stage work. Each item flows through all stages
@@ -108,8 +108,10 @@ spent reaches total, further `agent()` calls throw. Use for dynamic depth:
 `while (budget.total && budget.remaining() > 50_000) { … }`.
 
 ### `workflow(ref, args?) → Promise<any>`
-Run another script inline (one level only). `ref` is `{ scriptPath }`. Shares the
-concurrency cap and budget.
+Run another script inline (one level only — a child calling `workflow()` throws).
+`ref` is `{ scriptPath }`. Shares the concurrency cap, the 1,000-agent cap, and
+the budget; the child's `human()`/worker journal keys are namespaced (`w1:` …) so
+a `--resume` replays each side's own state.
 
 ## Sessionful workers (long-lived, steerable)
 

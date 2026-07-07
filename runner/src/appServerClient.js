@@ -15,6 +15,7 @@ export class AppServerClient extends EventEmitter {
   #stderrTail = "";
   #nextId = 1;
   #pending = new Map();
+  #waiters = new Set(); // in-flight waitForNotification calls — failed on transport death
   #state = "disconnected";
   #generation = 0;
 
@@ -60,12 +61,15 @@ export class AppServerClient extends EventEmitter {
     });
     this.#child.on("exit", (code, signal) => {
       if (generation !== this.#generation) return;
-      this.#closePending(new Error(`app-server exited code=${code} signal=${signal}`));
+      const err = new Error(`app-server exited code=${code} signal=${signal}`);
+      this.#closePending(err);
+      this.#failWaiters(err); // a dead server sends no more notifications — fail fast, not at timeout
       this.#state = "disconnected";
       this.emit("transport", { stage: "exit", code, signal });
     });
     this.#child.on("error", (err) => {
       this.#closePending(err);
+      this.#failWaiters(err);
       this.#state = "disconnected";
       this.emit("transport", { stage: "error", error: err });
     });
@@ -90,6 +94,7 @@ export class AppServerClient extends EventEmitter {
   async shutdown() {
     this.#generation += 1;
     this.#closePending(new Error("client shut down"));
+    this.#failWaiters(new Error("client shut down"));
     this.#state = "disconnected";
     try {
       this.#child?.stdin.end();
@@ -166,12 +171,19 @@ export class AppServerClient extends EventEmitter {
         cleanup();
         resolve(n);
       };
+      const waiter = { fail: (err) => { cleanup(); reject(err); } };
       const cleanup = () => {
         clearTimeout(timeout);
         this.off("notification", listener);
+        this.#waiters.delete(waiter);
       };
+      this.#waiters.add(waiter);
       this.on("notification", listener);
     });
+  }
+
+  #failWaiters(err) {
+    for (const w of [...this.#waiters]) w.fail(err);
   }
 
   #acceptStdout(text) {

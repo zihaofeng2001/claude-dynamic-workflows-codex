@@ -144,18 +144,24 @@ export function createRuntime({
   runAgent = codexAgent, // seam: injected in tests to capture resolved opts
   startSession = startCodexSession, // seam: injected in tests for sessionful workers
   humanChannel = null, // interactive involvement: { notify(q), wait(id, {timeoutMs}) -> {answer}|undefined }
+  nested = false, // true when this runtime hosts a child started by workflow()
+  counters = null, // shared with nested workflows so the agent cap spans the whole run
+  keyPrefix = "", // namespaces this runtime's sess:/human: journal keys (nested workflows)
 } = {}) {
-  let agentCount = 0;
+  const shared = counters ?? { agents: 0 };
   let currentPhase = null; // last phase() title; the fallback when opts.phase is unset
   const AGENT_CAP = 1000;
+  const ITEM_CAP = 4096; // per parallel()/pipeline() call, like the native runtime
   const meterSpent = () => (budgetMeter === "output" ? outputSpent() : tokensSpent());
 
   let sessionSeq = 0; // deterministic session ids (s1, s2, …) within this runtime
+  let wfSeq = 0; // deterministic child-workflow key prefixes (w1:, w2:, …)
   const openSessions = new Set(); // live sessions awaiting close() — drained by finalize()
 
-  // Runaway backstop shared by agent() and every session turn.
+  // Runaway backstop shared by agent() and every session turn — and, via the
+  // shared counter, by every nested workflow's agents too.
   function bumpAgentCount() {
-    if (++agentCount > AGENT_CAP) {
+    if (++shared.agents > AGENT_CAP) {
       throw new Error(`Agent cap (${AGENT_CAP}) exceeded — runaway workflow?`);
     }
   }
@@ -218,7 +224,10 @@ export function createRuntime({
     const key = journal
       ? journal.nextKey(prompt, { ...merged, model: pinnedModel ?? opts.model ?? defaultModel })
       : null;
-    if (key && journal.hit(key)) {
+    // A journaled null is not a real result (an interrupted turn) — re-run it live
+    // instead of replaying the gap. Legitimate results are never null: schema-less
+    // agents return text (possibly ""), and schema mismatches throw before recording.
+    if (key && journal.hit(key) && journal.get(key) != null) {
       onLog?.(`  ◦ agent (cached): ${label}`);
       onEvent?.({ type: "cached", id: key, label, phase: effectivePhase });
       return journal.get(key);
@@ -262,10 +271,18 @@ export function createRuntime({
     return result;
   }
 
+  // Oversized fan-ins are an explicit error, not a silent truncation (native cap).
+  function checkItemCap(n, fn) {
+    if (n > ITEM_CAP) {
+      throw new Error(`${fn}() got ${n} items — the cap is ${ITEM_CAP} per call. Batch the input.`);
+    }
+  }
+
   // BARRIER fan-out. A thunk that throws (or whose agent errors) resolves to null.
   // Each thunk runs under a layer-width store of thunks.length, so agent() calls
   // inside it can scale effort to the fan-out (see effortForLayerWidth).
   async function parallel(thunks) {
+    checkItemCap(thunks.length, "parallel");
     const width = thunks.length;
     return Promise.all(
       thunks.map((t) =>
@@ -285,6 +302,7 @@ export function createRuntime({
   // that item to null and skips its remaining stages. The whole per-item chain
   // runs under a layer-width store of items.length (the stage fan-out width).
   async function pipeline(items, ...stages) {
+    checkItemCap(items.length, "pipeline");
     const width = items.length;
     return Promise.all(
       items.map((item, i) =>
@@ -318,9 +336,20 @@ export function createRuntime({
     remaining: () => (budgetTotal ? Math.max(0, budgetTotal - meterSpent()) : Infinity),
   };
 
-  // Nested workflow, one level deep (matches the native cap). Accepts a
-  // {scriptPath}, a path string, a saved-workflow name (registry), or {name}.
+  // Nested workflow, one level deep (matches the native cap: a child started by
+  // workflow() cannot call workflow() itself). Accepts a {scriptPath}, a path
+  // string, a saved-workflow name (registry), or {name}.
   async function workflow(ref, subArgs) {
+    if (nested) {
+      throw new Error("workflow() nesting is one level only — a workflow started by workflow() cannot call workflow() itself");
+    }
+    // Namespace the child's sess:/human: journal keys. The prefix is allocated
+    // SYNCHRONOUSLY (before any await) so concurrent workflow() calls inside a
+    // parallel() get deterministic prefixes in thunk order — the same positional
+    // assumption resume already makes. Without this, a child restarts its own
+    // s1/q1 counters and its keys collide with the parent's in the shared journal
+    // (a --resume would then replay one side's answers into the other).
+    const childPrefix = `${keyPrefix}w${++wfSeq}:`;
     let scriptPath;
     if (ref && typeof ref === "object" && ref.scriptPath) {
       scriptPath = ref.scriptPath;
@@ -350,6 +379,8 @@ export function createRuntime({
       startSession,
       humanChannel,
       nested: true,
+      counters: shared, // the agent cap spans parent + children
+      keyPrefix: childPrefix,
     });
   }
 
@@ -589,7 +620,7 @@ export function createRuntime({
     const width = currentLayerWidth();
     const { effort } = resolveEffort(opts, width);
     const reqModel = pinnedModel ?? opts.model ?? defaultModel ?? null;
-    const id = `s${++sessionSeq}`;
+    const id = `${keyPrefix}s${++sessionSeq}`; // keyPrefix keeps nested workflows' sess: keys disjoint
 
     // Warm-context resume (--resume): a prior run journaled this worker's turns
     // under sess:<id>#<n> with its Codex thread id. Collect the completed-turn
@@ -707,7 +738,7 @@ export function createRuntime({
     const width = currentLayerWidth();
     const { effort } = resolveEffort(opts, width);
     const reqModel = pinnedModel ?? opts.model ?? defaultModel ?? null;
-    const id = `s${++sessionSeq}`;
+    const id = `${keyPrefix}s${++sessionSeq}`;
     bumpAgentCount();
     onAgentPlan?.({ label, phase, effort: effort ?? null, width, schema: !!opts.schema, kind: "session-start" });
     return new PlannedAgentSession({ id, label, phase, reqModel, effort, schema: opts.schema });
@@ -743,7 +774,7 @@ export function createRuntime({
       ? args.checkpointAnswers[qid] : undefined;
     const occ = humanOcc.get(qid) ?? 0;
     humanOcc.set(qid, occ + 1);
-    const key = `human:${qid}#${occ}`;
+    const key = `human:${keyPrefix}${qid}#${occ}`; // keyPrefix keeps nested workflows' gates disjoint
     if (pre !== undefined) {
       onLog?.(`  ⊟ human (${qid}): answered from args.checkpointAnswers`);
       if (journal) { try { await journal.record(key, qid, pre, { human: true, question: String(question), source: "args" }); } catch {} }

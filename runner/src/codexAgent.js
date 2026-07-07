@@ -158,6 +158,28 @@ export function parseSchemaResult(text, schema) {
   }
 }
 
+// Shallow structured-output check for object-rooted schemas (strict mode requires
+// an object root anyway): the parsed value must be an object carrying every
+// declared property — which is exactly what the strictified outputSchema makes the
+// server enforce, so a miss means the final text wasn't the structured output
+// (e.g. the fenced-JSON fallback grabbed a partial object out of prose). Returns a
+// problem string, or null when the value looks right. Deliberately NOT a full
+// JSON-Schema validator: nested shapes stay the server's job.
+export function schemaMismatch(value, schema) {
+  if (!schema || typeof schema !== "object") return null;
+  const t = Array.isArray(schema.type) ? schema.type[0] : schema.type;
+  if (!(t === "object" || (!t && schema.properties))) return null;
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return "the final message held no parseable JSON object";
+  }
+  const props = schema.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties)
+    ? Object.keys(schema.properties) : [];
+  const need = new Set([...(Array.isArray(schema.required) ? schema.required : []), ...props]);
+  const missing = [...need].filter((k) => !(k in value));
+  if (missing.length) return `missing required key(s): ${missing.join(", ")}`;
+  return null;
+}
+
 /**
  * Run `prompt` as one Codex agent turn (with retry). See README for opts.
  * Returns string | parsed object (schema) | null (interrupted).
@@ -235,13 +257,24 @@ async function runOneTurn(prompt, opts) {
     const startTurnRes = await client.startTurn(turnParams);
     const turnId = startTurnRes?.turn?.id;
 
-    const completed = await client.waitForNotification(
-      (n) =>
-        n.method === "turn/completed" &&
-        n.params?.threadId === threadId &&
-        (!turnId || n.params?.turn?.id === turnId),
-      opts.timeoutMs ?? 600_000,
-    );
+    let completed;
+    try {
+      completed = await client.waitForNotification(
+        (n) =>
+          n.method === "turn/completed" &&
+          n.params?.threadId === threadId &&
+          (!turnId || n.params?.turn?.id === turnId),
+        opts.timeoutMs ?? 600_000,
+      );
+    } catch (e) {
+      // Timed out (or the transport died). The turn may still be running
+      // server-side — interrupt it best-effort so a retry doesn't run alongside
+      // a zombie turn that keeps billing tokens. (Mirrors the session path.)
+      if (turnId) {
+        try { await client.interruptTurn(threadId, turnId); } catch {}
+      }
+      throw e;
+    }
 
     const turn = completed.params?.turn ?? {};
     if (turn.status === "interrupted") return null;
@@ -261,7 +294,20 @@ async function runOneTurn(prompt, opts) {
       tokens: tokensForThread(threadId),
     });
 
-    return parseSchemaResult(collector.text(), opts.schema);
+    const result = parseSchemaResult(collector.text(), opts.schema);
+    if (opts.schema) {
+      // The native runtime validates structured output and retries on mismatch.
+      // A mismatch here means the text wasn't the schema-constrained output (the
+      // tolerant fallback grabbed prose or a partial object) — retry the turn
+      // rather than hand the script a shape it will .map/.filter over blindly.
+      const problem = schemaMismatch(result, opts.schema);
+      if (problem) {
+        const err = new Error(`structured output mismatch: ${problem}`);
+        err.retryable = true;
+        throw err;
+      }
+    }
+    return result;
   } finally {
     collector.detach();
   }
@@ -288,6 +334,7 @@ function errorCode(e) {
 }
 
 export function isRetryable(e) {
+  if (e?.retryable === true) return true; // explicitly tagged (e.g. structured-output mismatch)
   const code = errorCode(e);
   if (code) return RETRYABLE_CODES.has(code);
   const msg = String(e?.message ?? "");
